@@ -1,0 +1,46 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust Cloudflare R2 / S3 AWS Signature V4 presigned direct uploads, private signed
+//! downloads, and database upload ledger for Laravel for Rust.
+
+pub mod config;
+pub mod models;
+pub mod service;
+pub mod sigv4;
+
+use laravel::config::{Config, Env};
+use laravel::container::Registrar;
+use laravel::foundation::ServiceProvider;
+
+pub use crate::config::{R2Config, is_active_content_type};
+pub use crate::models::{R2Upload, R2UploadView, UploadStatus, UploadVisibility};
+pub use crate::service::{
+    CreatePresignedUpload, PresignedDownload, PresignedUpload, R2UploadError, R2UploadService,
+    validate_purpose,
+};
+pub use crate::sigv4::{
+    PresignMethod, SignedHeaderRequest, SignedPresignedUrl, canonical_path_style_uri,
+    canonicalize_header_value, host_header_for_url, redact_presigned_url, sign_header_delete_at,
+    sign_header_head_at, sign_header_request_at, sign_presigned_get_at, sign_presigned_put_at,
+    sign_presigned_url_at, uri_encode, validate_object_key,
+};
+
+pub struct R2UploadsServiceProvider;
+
+impl ServiceProvider for R2UploadsServiceProvider {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        app.migrations()
+            .add(laravel::db::migrations!("database/migrations"));
+
+        app.singleton(async |app| {
+            let config = app.config().section::<R2Config>().clone();
+            R2UploadService::new(config).map_err(|err| {
+                tracing::error!(error = %err, "Invalid R2Config rejected");
+                laravel::Error::from(err)
+            })
+        });
+    }
+}
