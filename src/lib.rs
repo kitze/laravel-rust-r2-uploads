@@ -24,6 +24,8 @@ pub use crate::sigv4::{
     sign_presigned_url_at, uri_encode, validate_object_key,
 };
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct R2UploadsServiceProvider;
 
 impl ServiceProvider for R2UploadsServiceProvider {
@@ -33,7 +35,7 @@ impl ServiceProvider for R2UploadsServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<R2Config>().clone();
