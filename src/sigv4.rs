@@ -96,6 +96,44 @@ impl fmt::Debug for SignedHeaderRequest {
     }
 }
 
+/// Output of header-based AWS Signature V4 signing for a server-side `PUT` with a known body.
+///
+/// `Debug` intentionally redacts `authorization`, `signature`, and `security_token`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignedPutRequest {
+    pub url: String,
+    pub host: String,
+    pub amz_date: String,
+    pub content_sha256: String,
+    pub content_type: String,
+    pub cache_control: Option<String>,
+    pub security_token: Option<String>,
+    pub signed_headers: String,
+    pub authorization: String,
+    pub canonical_request: String,
+    pub signature: String,
+}
+
+impl fmt::Debug for SignedPutRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedPutRequest")
+            .field("url", &redact_presigned_url(&self.url))
+            .field("host", &self.host)
+            .field("amz_date", &self.amz_date)
+            .field("content_sha256", &self.content_sha256)
+            .field("content_type", &self.content_type)
+            .field("cache_control", &self.cache_control)
+            .field(
+                "security_token",
+                &self.security_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("signed_headers", &self.signed_headers)
+            .field("authorization", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Redacts the query string of a presigned URL so `X-Amz-Signature`, `X-Amz-Credential`, and
 /// `X-Amz-Security-Token` cannot leak into debug logs.
 pub fn redact_presigned_url(raw: &str) -> String {
@@ -351,9 +389,7 @@ pub(crate) fn sign_presigned_query_at(
             ));
         }
         let len = content_length.filter(|&v| v > 0).ok_or_else(|| {
-            R2UploadError::InvalidInput(
-                "PUT presigning requires a positive content_length".into(),
-            )
+            R2UploadError::InvalidInput("PUT presigning requires a positive content_length".into())
         })?;
 
         let canonical_ct = canonicalize_header_value(ct);
@@ -572,6 +608,117 @@ pub(crate) fn sign_header_request_for_bucket_at(
     })
 }
 
+/// Deterministically signs a server-side S3/R2 `PUT` request against `bucket` with a concrete
+/// byte payload using the `Authorization` header (SHA-256 payload digest + signed `content-type`,
+/// optional `cache-control`, `host`, `x-amz-content-sha256`, `x-amz-date`, and optional
+/// `x-amz-security-token`).
+pub fn sign_header_put_at(
+    config: &R2Config,
+    bucket: &str,
+    key: &str,
+    body: &[u8],
+    content_type: &str,
+    cache_control: Option<&str>,
+    now_unix: i64,
+) -> Result<SignedPutRequest, R2UploadError> {
+    config
+        .validate_ready()
+        .map_err(R2UploadError::InvalidConfig)?;
+    let bucket = validate_bucket_name(bucket, "bucket").map_err(R2UploadError::InvalidInput)?;
+    validate_object_key(key)?;
+
+    if content_type.bytes().any(|b| b.is_ascii_control()) {
+        return Err(R2UploadError::InvalidInput(
+            "content_type must be 1..=128 printable bytes".into(),
+        ));
+    }
+    let ct = content_type.trim();
+    if ct.is_empty() || ct.len() > 128 {
+        return Err(R2UploadError::InvalidInput(
+            "content_type must be 1..=128 printable bytes".into(),
+        ));
+    }
+    let canonical_ct = canonicalize_header_value(ct);
+
+    let canonical_cc = match cache_control {
+        Some(raw) => {
+            if raw.bytes().any(|b| b.is_ascii_control()) || raw.len() > 256 {
+                return Err(R2UploadError::InvalidInput(
+                    "cache_control must be <= 256 printable bytes".into(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(canonicalize_header_value(trimmed))
+            }
+        }
+        None => None,
+    };
+
+    let endpoint = config
+        .validated_endpoint()
+        .map_err(R2UploadError::InvalidConfig)?;
+    let region = config
+        .validated_region()
+        .map_err(R2UploadError::InvalidConfig)?;
+    let access_key_id = config.access_key_id.trim();
+    let secret_access_key = config.secret_access_key.trim();
+    let session_token = config.normalized_session_token().map(str::to_owned);
+
+    let (amz_date, date_stamp) = format_amz_timestamps(now_unix)?;
+    let host = host_header_for_url(&endpoint)?;
+    let canonical_uri = canonical_path_style_uri(&endpoint, bucket, key);
+    let credential_scope = format!("{date_stamp}/{region}/{AWS_SERVICE}/{AWS_TERMINATOR}");
+    let content_sha256 = hex::encode(Sha256::digest(body));
+
+    let mut headers_to_sign: BTreeMap<&'static str, String> = BTreeMap::new();
+    headers_to_sign.insert("content-type", canonical_ct.clone());
+    if let Some(ref cc) = canonical_cc {
+        headers_to_sign.insert("cache-control", cc.clone());
+    }
+    headers_to_sign.insert("host", host.clone());
+    headers_to_sign.insert("x-amz-content-sha256", content_sha256.clone());
+    headers_to_sign.insert("x-amz-date", amz_date.clone());
+    if let Some(ref token) = session_token {
+        headers_to_sign.insert("x-amz-security-token", token.clone());
+    }
+
+    let (canonical_headers, signed_headers) = build_canonical_headers(&headers_to_sign);
+
+    let canonical_request =
+        format!("PUT\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{content_sha256}");
+
+    let signature = compute_sigv4_signature(
+        secret_access_key,
+        &date_stamp,
+        region,
+        &amz_date,
+        &credential_scope,
+        &canonical_request,
+    );
+
+    let authorization = format!(
+        "{AWS_ALGORITHM} Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    let url = format!("{}://{}{}", endpoint.scheme(), host, canonical_uri);
+
+    Ok(SignedPutRequest {
+        url,
+        host,
+        amz_date,
+        content_sha256,
+        content_type: canonical_ct,
+        cache_control: canonical_cc,
+        security_token: session_token,
+        signed_headers,
+        authorization,
+        canonical_request,
+        signature,
+    })
+}
+
 fn build_canonical_headers(headers: &BTreeMap<&'static str, String>) -> (String, String) {
     let mut canonical_headers = String::new();
     let mut signed_header_names = Vec::with_capacity(headers.len());
@@ -671,5 +818,81 @@ mod tests {
             "image/png; charset= utf-8"
         );
         assert_eq!(canonicalize_header_value("   a   b\t\tc  "), "a b c");
+    }
+
+    #[test]
+    fn sigv4_header_put_matches_ts_sponsor_artwork_known_answer_vectors() {
+        let mut cfg = R2Config::new();
+        cfg.endpoint = "https://acct.r2.cloudflarestorage.com".into();
+        cfg.bucket = "media".into();
+        cfg.region = "auto".into();
+        cfg.access_key_id = "AKIDEXAMPLE".into();
+        cfg.secret_access_key = "test-only-secret".into();
+
+        let webp = b"RIFF\x00\x00\x00\x00WEBP\x01\x02\x03\x04";
+        let ts = 1_792_670_400; // 2026-10-22T12:00:00Z
+
+        // Vector 1: without Cache-Control (matches sponsor-artwork.spec.ts test case).
+        let signed = sign_header_put_at(&cfg, "media", "k", webp, "image/webp", None, ts).unwrap();
+        assert_eq!(signed.url, "https://acct.r2.cloudflarestorage.com/media/k");
+        assert_eq!(signed.amz_date, "20261022T120000Z");
+        assert_eq!(
+            signed.content_sha256,
+            "4eed87ecd90a4098e233e620e164b1d3b7f787d4dedda665141721ed84cd4443"
+        );
+        assert_eq!(
+            signed.signed_headers,
+            "content-type;host;x-amz-content-sha256;x-amz-date"
+        );
+        assert_eq!(
+            signed.signature,
+            "3ccd0b0947dfb46ef352c42c930090e56597afa378edede4614dc1ea237304ca"
+        );
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261022/auto/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=3ccd0b0947dfb46ef352c42c930090e56597afa378edede4614dc1ea237304ca"
+        );
+
+        // Vector 2: with immutable Cache-Control and content-addressed sponsor artwork key.
+        let key = "sponsors/a64d7eaa25b43ee5a36ef8f5/4eed87ecd90a4098e233e620e164b1d3b7f787d4dedda665141721ed84cd4443.webp";
+        let signed_cc = sign_header_put_at(
+            &cfg,
+            "media",
+            key,
+            webp,
+            "image/webp",
+            Some("public, max-age=31536000, immutable"),
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            signed_cc.signed_headers,
+            "cache-control;content-type;host;x-amz-content-sha256;x-amz-date"
+        );
+        assert_eq!(
+            signed_cc.signature,
+            "aac1d6d97068cbfadbf2117d3f570bfdd450b85457b0fee258a12d687af2b80c"
+        );
+
+        // Debug output must redact authorization and signature.
+        let dbg = format!("{signed_cc:?}");
+        assert!(!dbg.contains(&signed_cc.signature));
+        assert!(!dbg.contains("AKIDEXAMPLE"));
+
+        // Invalid content_type or cache_control with control chars rejected.
+        assert!(sign_header_put_at(&cfg, "media", "k", webp, "", None, ts).is_err());
+        assert!(sign_header_put_at(&cfg, "media", "k", webp, "image/webp\r\n", None, ts).is_err());
+        assert!(
+            sign_header_put_at(
+                &cfg,
+                "media",
+                "k",
+                webp,
+                "image/webp",
+                Some("public\r\nx: y"),
+                ts
+            )
+            .is_err()
+        );
     }
 }

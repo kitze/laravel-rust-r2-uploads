@@ -6,13 +6,14 @@ use laravel::errors::Status;
 use laravel::http::client;
 use laravel::model::create;
 use laravel::time::ToSpan;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::{MIN_PRESIGN_PUT_TTL_SECS, R2Config, is_active_content_type};
 use crate::models::{R2Upload, R2UploadView, UploadStatus, UploadVisibility};
 use crate::sigv4::{
     redact_presigned_url, redact_private_url, sign_header_delete_at, sign_header_head_at,
-    sign_presigned_get_at, sign_presigned_put_at, uri_encode, validate_object_key,
+    sign_header_put_at, sign_presigned_get_at, sign_presigned_put_at, uri_encode,
+    validate_object_key,
 };
 
 const MAX_OWNER_ID_BYTES: usize = 128;
@@ -37,7 +38,9 @@ pub enum R2UploadError {
     #[status(500)]
     InvalidConfig(String),
 
-    #[error("Private uploads require a dedicated R2_UPLOADS_PRIVATE_BUCKET distinct from R2_UPLOADS_BUCKET when R2_UPLOADS_PUBLIC_BASE_URL is configured.")]
+    #[error(
+        "Private uploads require a dedicated R2_UPLOADS_PRIVATE_BUCKET distinct from R2_UPLOADS_BUCKET when R2_UPLOADS_PUBLIC_BASE_URL is configured."
+    )]
     #[status(500)]
     PrivateBucketRequired,
 
@@ -65,7 +68,9 @@ pub enum R2UploadError {
     #[status(409)]
     ObjectNotFound,
 
-    #[error("Uploaded object size ({actual_bytes} bytes) does not match authorized size ({expected_bytes} bytes).")]
+    #[error(
+        "Uploaded object size ({actual_bytes} bytes) does not match authorized size ({expected_bytes} bytes)."
+    )]
     #[status(409)]
     ObjectSizeMismatch {
         expected_bytes: u64,
@@ -242,6 +247,19 @@ impl fmt::Debug for PresignedDownload {
     }
 }
 
+/// Result of a server-side direct `PUT` object upload to R2/S3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PutObjectResult {
+    pub bucket: String,
+    pub key: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub etag: Option<String>,
+    /// Public CDN URL (`<R2_UPLOADS_PUBLIC_BASE_URL>/<key>`) when `public_base_url` is set.
+    pub public_url: Option<String>,
+}
+
 /// Presigned direct upload, signed private download, and DB upload ledger service.
 #[derive(Debug, Clone)]
 pub struct R2UploadService {
@@ -298,18 +316,18 @@ impl R2UploadService {
                 .iter()
                 .any(|allowed| allowed == &content_type)
         {
-            return Err(R2UploadError::DisallowedContentType(sanitize_mime_for_error(
-                &req.content_type,
-            )));
+            return Err(R2UploadError::DisallowedContentType(
+                sanitize_mime_for_error(&req.content_type),
+            ));
         }
 
         if req.visibility == UploadVisibility::Public
             && is_active_content_type(&content_type)
             && !self.config.allow_active_public_types
         {
-            return Err(R2UploadError::DisallowedContentType(sanitize_mime_for_error(
-                &content_type,
-            )));
+            return Err(R2UploadError::DisallowedContentType(
+                sanitize_mime_for_error(&content_type),
+            ));
         }
 
         if req.size_bytes == 0 {
@@ -973,6 +991,35 @@ impl R2UploadService {
         Ok(u64::try_from(count.max(0)).unwrap_or(0))
     }
 
+    /// Server-side direct `PUT` of raw bytes to the configured primary R2/S3 bucket using AWS
+    /// Signature V4 header authentication.
+    ///
+    /// Fails closed with [`R2UploadError::Disabled`] when `R2_UPLOADS_ENABLED=false`.
+    pub async fn put_object_bytes(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        content_type: &str,
+        cache_control: Option<&str>,
+    ) -> Result<PutObjectResult, R2UploadError> {
+        self.ensure_ready()?;
+        put_r2_object_bytes(&self.config, key, bytes, content_type, cache_control).await
+    }
+
+    /// Validates sponsor artwork magic bytes and size limits (WebP <= 1 MiB or GIF <= 10 MiB),
+    /// computes the content-addressed `sponsors/<owner24_hex>/<sha256>.<ext>` key, and uploads
+    /// directly to the configured primary R2 bucket with immutable `Cache-Control`.
+    ///
+    /// Fails closed with [`R2UploadError::Disabled`] when `R2_UPLOADS_ENABLED=false`.
+    pub async fn upload_sponsor_artwork(
+        &self,
+        owner: &str,
+        bytes: &[u8],
+    ) -> Result<PutObjectResult, R2UploadError> {
+        self.ensure_ready()?;
+        crate::artwork::upload_sponsor_artwork_bytes(&self.config, owner, bytes).await
+    }
+
     fn resolve_bucket(&self, visibility: UploadVisibility) -> Result<&str, R2UploadError> {
         let primary = self
             .config
@@ -1011,6 +1058,101 @@ impl R2UploadService {
             .validate_ready()
             .map_err(R2UploadError::InvalidConfig)
     }
+}
+
+/// Standalone server-side direct `PUT` of raw bytes to `config.bucket` using AWS Signature V4
+/// header authentication (`laravel::http::client::put` / `reqwest` with redirects disabled).
+///
+/// Validates `config`, `key`, `content_type`, optional `cache_control`, and `config.max_file_bytes`.
+pub async fn put_r2_object_bytes(
+    config: &R2Config,
+    key: &str,
+    bytes: &[u8],
+    content_type: &str,
+    cache_control: Option<&str>,
+) -> Result<PutObjectResult, R2UploadError> {
+    config
+        .validate_ready()
+        .map_err(R2UploadError::InvalidConfig)?;
+
+    let size_bytes = bytes.len() as u64;
+    if size_bytes > config.max_file_bytes {
+        return Err(R2UploadError::FileTooLarge {
+            size_bytes,
+            max_bytes: config.max_file_bytes,
+        });
+    }
+
+    let bucket = config
+        .validated_bucket()
+        .map_err(R2UploadError::InvalidConfig)?;
+    let now_secs = laravel::now().timestamp().as_second();
+    let signed = sign_header_put_at(
+        config,
+        bucket,
+        key,
+        bytes,
+        content_type,
+        cache_control,
+        now_secs,
+    )?;
+
+    let mut req = client::put(&signed.url)
+        .body(bytes.to_vec(), &signed.content_type)
+        .header("x-amz-date", &signed.amz_date)
+        .header("x-amz-content-sha256", &signed.content_sha256)
+        .header("authorization", &signed.authorization)
+        .timeout(15.seconds())
+        .configure_transport(|t| t.redirect(client::reqwest::redirect::Policy::none()));
+    if let Some(ref cc) = signed.cache_control {
+        req = req.header("cache-control", cc);
+    }
+    if let Some(ref token) = signed.security_token {
+        req = req.header("x-amz-security-token", token);
+    }
+
+    let response = req.await.map_err(|err| {
+        tracing::warn!(error = %err, key = %key, "Failed to reach R2 for direct PUT");
+        R2UploadError::Transport {
+            operation: "put_object",
+        }
+    })?;
+
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        tracing::warn!(key = %key, status, "R2 direct PUT returned non-2xx status");
+        return Err(R2UploadError::RemoteError {
+            operation: "put_object",
+            status,
+        });
+    }
+
+    let etag = response
+        .header("etag")
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.bytes().any(|b| b.is_ascii_control()))
+        .map(|v| v.chars().take(MAX_ETAG_BYTES).collect::<String>());
+
+    let public_url = config
+        .validated_public_base_url()
+        .map_err(R2UploadError::InvalidConfig)?
+        .map(|base| {
+            let encoded_key = key
+                .split('/')
+                .map(|seg| uri_encode(seg, true))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{}/{encoded_key}", base.as_str().trim_end_matches('/'))
+        });
+
+    Ok(PutObjectResult {
+        bucket: bucket.to_owned(),
+        key: key.to_owned(),
+        content_type: signed.content_type,
+        size_bytes,
+        etag,
+        public_url,
+    })
 }
 
 async fn find_for_owner_in(

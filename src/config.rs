@@ -134,10 +134,7 @@ impl fmt::Debug for R2Config {
             )
             .field(
                 "public_base_url",
-                &self
-                    .public_base_url
-                    .as_deref()
-                    .map(sanitize_url_for_debug),
+                &self.public_base_url.as_deref().map(sanitize_url_for_debug),
             )
             .field("presign_put_ttl_secs", &self.presign_put_ttl_secs)
             .field("presign_get_ttl_secs", &self.presign_get_ttl_secs)
@@ -253,7 +250,8 @@ impl R2Config {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return Err(
-                "R2_UPLOADS_REGION must contain only lowercase ASCII letters, digits, or '-'".into(),
+                "R2_UPLOADS_REGION must contain only lowercase ASCII letters, digits, or '-'"
+                    .into(),
             );
         }
         Ok(region)
@@ -295,7 +293,9 @@ impl R2Config {
             ));
         }
         if self.allowed_mime_types().is_empty() {
-            return Err("R2_UPLOADS_ALLOWED_CONTENT_TYPES must include at least one MIME type".into());
+            return Err(
+                "R2_UPLOADS_ALLOWED_CONTENT_TYPES must include at least one MIME type".into(),
+            );
         }
         Ok(())
     }

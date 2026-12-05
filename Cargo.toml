@@ -1,13 +1,13 @@
 [package]
 name = "laravel-rust-r2-uploads"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 authors = ["Kitze <kitze@kitze.io>"]
 repository = "https://github.com/kitze/laravel-rust-r2-uploads"
 readme = "README.md"
-description = "Pure-Rust Cloudflare R2 and S3 AWS Signature V4 presigned direct uploads, private signed downloads, and database upload ledger for Laravel for Rust."
+description = "Pure-Rust Cloudflare R2 and S3 AWS Signature V4 presigned direct uploads, server-side SigV4 PUT, sponsor artwork validation, private signed downloads, and database upload ledger for Laravel for Rust."
 keywords = ["laravel", "r2", "s3", "uploads", "presigned"]
 categories = ["web-programming", "cryptography"]
 

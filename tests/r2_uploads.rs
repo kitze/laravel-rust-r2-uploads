@@ -226,15 +226,17 @@ fn sigv4_known_answer_vectors_session_token_disposition_and_whitespace() {
     assert_eq!(signed_get.signed_headers, "host");
 
     // 2. Header-signed HEAD against fixed independently computed expected signature.
-    let signed_head = sign_header_head_at(&cfg, "examplebucket", "test.txt", AWS_TS)
-        .expect("header-sign HEAD");
+    let signed_head =
+        sign_header_head_at(&cfg, "examplebucket", "test.txt", AWS_TS).expect("header-sign HEAD");
     assert_eq!(
         signed_head.signature,
         "4c35cdebfbfd71b5f1fe886703447d3f18c0ee03b67348361bac756716eaee32"
     );
-    assert!(signed_head
-        .authorization
-        .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date"));
+    assert!(
+        signed_head
+            .authorization
+            .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")
+    );
     assert_eq!(signed_head.security_token, None);
 
     // 3. Header-signed DELETE WITH session token against fixed independently computed expected signature.
@@ -245,9 +247,11 @@ fn sigv4_known_answer_vectors_session_token_disposition_and_whitespace() {
         signed_del.signature,
         "50e5a096204584f1f85984c3a3295839caaa80581f7f39184cc7331054e93ac4"
     );
-    assert!(signed_del
-        .authorization
-        .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token"));
+    assert!(
+        signed_del
+            .authorization
+            .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+    );
     assert_eq!(
         signed_del.security_token.as_deref(),
         Some("IQoJb3JpZ2luX2VjEC0=")
@@ -278,7 +282,9 @@ fn sigv4_known_answer_vectors_session_token_disposition_and_whitespace() {
         Some("IQoJb3JpZ2luX2VjEC0=")
     );
     assert_eq!(
-        params.get("response-content-disposition").map(String::as_str),
+        params
+            .get("response-content-disposition")
+            .map(String::as_str),
         Some("attachment; filename=\"photo.png\"")
     );
 
@@ -308,7 +314,15 @@ fn sigv4_known_answer_vectors_session_token_disposition_and_whitespace() {
 
     // 6. Disallowed signing method combinations fail closed.
     assert!(matches!(
-        sign_presigned_url_at(&cfg, PresignMethod::Delete, "a/b.png", None, None, 60, BASE_TS),
+        sign_presigned_url_at(
+            &cfg,
+            PresignMethod::Delete,
+            "a/b.png",
+            None,
+            None,
+            60,
+            BASE_TS
+        ),
         Err(R2UploadError::InvalidInput(_))
     ));
     assert!(matches!(
@@ -317,7 +331,10 @@ fn sigv4_known_answer_vectors_session_token_disposition_and_whitespace() {
     ));
 
     // 7. Header whitespace normalization collapses internal runs.
-    assert_eq!(canonicalize_header_value("  foo   bar\t\tbaz  "), "foo bar baz");
+    assert_eq!(
+        canonicalize_header_value("  foo   bar\t\tbaz  "),
+        "foo bar baz"
+    );
 }
 
 #[test]
@@ -461,8 +478,8 @@ async fn c1_h1_verified_head_confirm_dto_redaction_and_uniform_not_found(
     let uploads = app.resolve::<R2UploadService>().await;
 
     // 1. Issue a Private upload (default visibility) -> lands in example-private bucket!
-    let priv_req = CreatePresignedUpload::new("user_1", "selfies", "image/webp", 8192)
-        .expires_in_secs(600);
+    let priv_req =
+        CreatePresignedUpload::new("user_1", "selfies", "image/webp", 8192).expires_in_secs(600);
     let priv_grant = uploads.create_presigned_upload(priv_req).await?;
     assert_eq!(priv_grant.upload.visibility, UploadVisibility::Private);
     assert_eq!(priv_grant.upload.status, UploadStatus::Pending);
@@ -471,7 +488,11 @@ async fn c1_h1_verified_head_confirm_dto_redaction_and_uniform_not_found(
     assert_eq!(priv_grant.record().bucket, "example-private");
     assert_eq!(priv_grant.upload.put_expires_at, BASE_TS + 300);
     assert_eq!(priv_grant.upload.expires_at, Some(BASE_TS + 600));
-    assert!(priv_grant.upload_url.contains("/example-private/selfies/2025/12/"));
+    assert!(
+        priv_grant
+            .upload_url
+            .contains("/example-private/selfies/2025/12/")
+    );
 
     // Serialized JSON DTO MUST omit internal DB id, owner_id, bucket, and private object_key!
     let json_val: Value = serde_json::to_value(&priv_grant).unwrap();
@@ -515,10 +536,12 @@ async fn c1_h1_verified_head_confirm_dto_redaction_and_uniform_not_found(
             .await,
         Err(R2UploadError::NotFound)
     ));
-    assert!(uploads
-        .find_for_owner("attacker_99", &priv_grant.upload.public_id)
-        .await?
-        .is_none());
+    assert!(
+        uploads
+            .find_for_owner("attacker_99", &priv_grant.upload.public_id)
+            .await?
+            .is_none()
+    );
 
     // 3. H1: verify_and_confirm_upload checks remote HEAD -> 404 returns ObjectNotFound!
     {
@@ -617,9 +640,11 @@ async fn c1_h1_verified_head_confirm_dto_redaction_and_uniform_not_found(
         .await?;
     assert_eq!(download.expires_in_secs, 600);
     assert!(download.download_url.contains("/example-private/"));
-    assert!(download
-        .download_url
-        .contains("response-content-disposition=attachment"));
+    assert!(
+        download
+            .download_url
+            .contains("response-content-disposition=attachment")
+    );
     assert!(download.download_url.contains("X-Amz-Security-Token="));
     assert_eq!(download.upload.object_key, None);
 
@@ -645,11 +670,13 @@ async fn c1_h1_verified_head_confirm_dto_redaction_and_uniform_not_found(
         pub_grant.upload.object_key.as_deref(),
         Some(pub_grant.record().object_key.as_str())
     );
-    assert!(pub_grant
-        .public_url
-        .as_deref()
-        .unwrap()
-        .starts_with("https://media.example.com/avatars/2025/12/"));
+    assert!(
+        pub_grant
+            .public_url
+            .as_deref()
+            .unwrap()
+            .starts_with("https://media.example.com/avatars/2025/12/")
+    );
 
     let pub_c1 = uploads
         .confirm_upload_unchecked("user_1", &pub_grant.upload.public_id)
@@ -749,7 +776,10 @@ async fn h2_h3_h4_grace_period_put_cap_race_safe_prune_and_durable_purge(
     let confirmed_late = uploads
         .confirm_upload_unchecked("user_1", &late_confirm.upload.public_id)
         .await?;
-    assert_eq!(confirmed_late.parsed_status(), Some(UploadStatus::Confirmed));
+    assert_eq!(
+        confirmed_late.parsed_status(),
+        Some(UploadStatus::Confirmed)
+    );
 
     // Unpurged deletions now include short_grant AND early_deleted (both have put_expires_at <= now).
     let unpurged = uploads.list_unpurged_deletions(100).await?;
@@ -801,7 +831,10 @@ async fn h2_h3_h4_grace_period_put_cap_race_safe_prune_and_durable_purge(
         .find_for_owner("user_1", &late_confirm.upload.public_id)
         .await?
         .unwrap();
-    assert_eq!(still_confirmed.parsed_status(), Some(UploadStatus::Confirmed));
+    assert_eq!(
+        still_confirmed.parsed_status(),
+        Some(UploadStatus::Confirmed)
+    );
 
     // Bounded batch limit test: create 5 short-lived uploads and prune in batches of 2.
     let t_batch = BASE_TS + 4000;
@@ -856,10 +889,7 @@ async fn m6_denies_active_script_capable_types_for_public_uploads_by_default(
     let nasty_mime = format!("text/html\r\n<script>{}", "x".repeat(200));
     let err = uploads
         .create_presigned_upload(CreatePresignedUpload::new(
-            "user_1",
-            "assets",
-            nasty_mime,
-            1024,
+            "user_1", "assets", nasty_mime, 1024,
         ))
         .await
         .unwrap_err();
@@ -1046,7 +1076,10 @@ async fn concurrent_confirm_vs_prune_and_db_check_constraints(
     )
     .insert()
     .await;
-    assert!(bad_size.is_err(), "CHECK constraint must reject size_bytes = 0");
+    assert!(
+        bad_size.is_err(),
+        "CHECK constraint must reject size_bytes = 0"
+    );
 
     let bad_vis = laravel::db::query!(
         "INSERT INTO r2_uploads (public_id, owner_id, bucket, purpose, object_key, content_type, size_bytes, visibility, status, put_expires_at, created_at, updated_at)
@@ -1054,7 +1087,145 @@ async fn concurrent_confirm_vs_prune_and_db_check_constraints(
     )
     .insert()
     .await;
-    assert!(bad_vis.is_err(), "CHECK constraint must reject invalid visibility");
+    assert!(
+        bad_vis.is_err(),
+        "CHECK constraint must reject invalid visibility"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn direct_sigv4_put_object_bytes_and_sponsor_artwork_upload(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel_rust_r2_uploads::{
+        ARTWORK_CACHE_CONTROL, ArtworkFormat, detect_artwork_format, is_own_artwork_url,
+        put_r2_object_bytes, sponsor_artwork_key,
+    };
+
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let uploads = app.resolve::<R2UploadService>().await;
+
+    let webp = b"RIFF\x00\x00\x00\x00WEBP\x01\x02\x03\x04";
+    assert_eq!(detect_artwork_format(webp), Some(ArtworkFormat::Webp));
+    let expected_key = sponsor_artwork_key("kitze.io:sp_1", webp, ArtworkFormat::Webp);
+
+    // 1. upload_sponsor_artwork sends SigV4 PUT with immutable Cache-Control and exact body.
+    {
+        let http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response()
+                .status(200)
+                .header("etag", "\"etag-webp-1\""),
+        );
+
+        let result = uploads
+            .upload_sponsor_artwork("kitze.io:sp_1", webp)
+            .await?;
+        assert_eq!(result.bucket, "example-public");
+        assert_eq!(result.key, expected_key);
+        assert_eq!(result.content_type, "image/webp");
+        assert_eq!(result.size_bytes, webp.len() as u64);
+        assert_eq!(result.etag.as_deref(), Some("\"etag-webp-1\""));
+        let public_url = result.public_url.as_deref().unwrap();
+        assert_eq!(
+            public_url,
+            format!("https://media.example.com/{expected_key}")
+        );
+        assert!(is_own_artwork_url(
+            public_url,
+            Some("https://media.example.com")
+        ));
+
+        http.assert_sent(|req| {
+            req.method() == laravel::http::Method::PUT
+                && req.url()
+                    == format!(
+                        "https://acct123.r2.cloudflarestorage.com/example-public/{expected_key}"
+                    )
+                && req.body() == webp
+                && req.header("content-type") == Some("image/webp")
+                && req.header("cache-control") == Some(ARTWORK_CACHE_CONTROL)
+                && req.header("x-amz-date") == Some("20251203T000000Z")
+                && req.header("x-amz-content-sha256")
+                    == Some("4eed87ecd90a4098e233e620e164b1d3b7f787d4dedda665141721ed84cd4443")
+                && req.header("x-amz-security-token") == Some(TEST_SESSION_TOKEN)
+                && req
+                    .header("authorization")
+                    .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 Credential="))
+        });
+    }
+
+    // 2. Invalid artwork bytes (SVG) rejected before making any network call.
+    assert!(matches!(
+        uploads
+            .upload_sponsor_artwork("kitze.io:sp_1", b"<svg onload=alert(1)>")
+            .await,
+        Err(R2UploadError::InvalidInput(_))
+    ));
+
+    // 3. Standalone put_r2_object_bytes works with an R2Config directly and surfaces non-2xx errors.
+    {
+        let mut standalone_cfg = uploads.config().clone();
+        standalone_cfg.enabled = false; // standalone helper checks validate_ready(), not enabled flag.
+        let http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response().status(200),
+        );
+        let res = put_r2_object_bytes(
+            &standalone_cfg,
+            "static/hello.txt",
+            b"hello r2",
+            "text/plain",
+            None,
+        )
+        .await?;
+        assert_eq!(res.key, "static/hello.txt");
+        assert_eq!(
+            res.public_url.as_deref(),
+            Some("https://media.example.com/static/hello.txt")
+        );
+        http.assert_sent(|req| {
+            req.method() == laravel::http::Method::PUT
+                && req.body() == b"hello r2"
+                && req.header("cache-control").is_none()
+        });
+    }
+
+    // 4. Non-2xx status from R2 returns RemoteError { operation: "put_object", status }.
+    {
+        let _http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response().status(403),
+        );
+        assert!(matches!(
+            uploads
+                .put_object_bytes("sponsors/test.webp", webp, "image/webp", None)
+                .await,
+            Err(R2UploadError::RemoteError {
+                operation: "put_object",
+                status: 403
+            })
+        ));
+    }
+
+    // 5. Disabled service fails closed with Disabled.
+    let mut disabled_cfg = uploads.config().clone();
+    disabled_cfg.enabled = false;
+    let disabled_svc = R2UploadService::new(disabled_cfg)?;
+    assert!(matches!(
+        disabled_svc
+            .put_object_bytes("sponsors/test.webp", webp, "image/webp", None)
+            .await,
+        Err(R2UploadError::Disabled)
+    ));
+    assert!(matches!(
+        disabled_svc
+            .upload_sponsor_artwork("kitze.io:sp_1", webp)
+            .await,
+        Err(R2UploadError::Disabled)
+    ));
 
     Ok(())
 }

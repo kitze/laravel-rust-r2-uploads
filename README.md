@@ -312,6 +312,16 @@ async fn cleanup_expired_uploads(uploads: Inject<R2UploadService>) -> laravel::R
 }
 ```
 
+## Server-Side Direct PUT & Sponsor Artwork (v0.3.0)
+
+In addition to browser-direct presigned uploads, v0.3.0 adds pure-Rust server-side SigV4 `PUT` uploads and sponsor artwork validation:
+
+- `ArtworkFormat` (`Webp`, `Gif`), `MAX_ARTWORK_SIZE` (10 MiB), `MAX_STILL_ARTWORK_SIZE` (1 MiB), `ARTWORK_CACHE_CONTROL`.
+- `detect_artwork_format(bytes)` — strict magic-byte validation for still WebP (`RIFF..WEBP <= 1 MiB`) and GIF (`GIF87a`/`GIF89a`, `>= 14` bytes, non-zero dimensions, `0x3b` trailer, `<= 10 MiB`).
+- `sponsor_artwork_key(owner, bytes, format)` — content-addressed key `sponsors/<owner24_hex>/<sha256>.<ext>` (`is_sponsor_artwork_key`, `is_own_artwork_url`).
+- `sign_header_put_at` — deterministic AWS SigV4 header-signed `PUT` with SHA-256 payload digest and optional `Cache-Control`.
+- `R2UploadService::put_object_bytes`, `R2UploadService::upload_sponsor_artwork`, `put_r2_object_bytes`, `upload_sponsor_artwork_bytes` — direct server-side R2 `PUT` returning `PutObjectResult`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

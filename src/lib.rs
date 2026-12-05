@@ -2,6 +2,7 @@
 //! Pure-Rust Cloudflare R2 / S3 AWS Signature V4 presigned direct uploads, private signed
 //! downloads, and database upload ledger for Laravel for Rust.
 
+pub mod artwork;
 pub mod config;
 pub mod models;
 pub mod service;
@@ -11,17 +12,23 @@ use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 
+pub use crate::artwork::{
+    ARTWORK_CACHE_CONTROL, ArtworkFormat, MAX_ARTWORK_SIZE, MAX_STILL_ARTWORK_SIZE,
+    detect_artwork_format, is_own_artwork_url, is_sponsor_artwork_key, sponsor_artwork_key,
+    upload_sponsor_artwork_bytes,
+};
 pub use crate::config::{R2Config, is_active_content_type};
 pub use crate::models::{R2Upload, R2UploadView, UploadStatus, UploadVisibility};
 pub use crate::service::{
-    CreatePresignedUpload, PresignedDownload, PresignedUpload, R2UploadError, R2UploadService,
-    validate_purpose,
+    CreatePresignedUpload, PresignedDownload, PresignedUpload, PutObjectResult, R2UploadError,
+    R2UploadService, put_r2_object_bytes, validate_purpose,
 };
 pub use crate::sigv4::{
-    PresignMethod, SignedHeaderRequest, SignedPresignedUrl, canonical_path_style_uri,
-    canonicalize_header_value, host_header_for_url, redact_presigned_url, sign_header_delete_at,
-    sign_header_head_at, sign_header_request_at, sign_presigned_get_at, sign_presigned_put_at,
-    sign_presigned_url_at, uri_encode, validate_object_key,
+    PresignMethod, SignedHeaderRequest, SignedPresignedUrl, SignedPutRequest,
+    canonical_path_style_uri, canonicalize_header_value, host_header_for_url, redact_presigned_url,
+    sign_header_delete_at, sign_header_head_at, sign_header_put_at, sign_header_request_at,
+    sign_presigned_get_at, sign_presigned_put_at, sign_presigned_url_at, uri_encode,
+    validate_object_key,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");
@@ -34,8 +41,7 @@ impl ServiceProvider for R2UploadsServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.migrations()
-            .add(migrations());
+        app.migrations().add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<R2Config>().clone();
