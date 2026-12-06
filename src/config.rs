@@ -324,20 +324,28 @@ pub(crate) fn validate_bucket_name<'a>(raw: &'a str, name: &str) -> Result<&'a s
 }
 
 /// Returns `true` for script-capable / active browser content types that pose stored-XSS risk
-/// when served from a public origin.
+/// when served from a public origin (HTML, JavaScript/ECMAScript, XML, XSL, and `*+xml` types
+/// including SVG and XHTML).
 pub fn is_active_content_type(mime: &str) -> bool {
-    let base = mime.split(';').next().unwrap_or(mime).trim();
-    matches!(
-        base,
-        "image/svg+xml"
-            | "text/html"
-            | "application/xhtml+xml"
-            | "text/javascript"
-            | "application/javascript"
-            | "application/x-javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-    )
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase();
+    base == "text/html"
+        || base == "text/xml"
+        || base == "application/xml"
+        || base == "text/xsl"
+        || base.ends_with("+xml")
+        || matches!(
+            base.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "text/ecmascript"
+        )
 }
 
 fn validate_base_url(

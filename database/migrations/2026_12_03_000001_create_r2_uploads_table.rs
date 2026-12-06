@@ -1,6 +1,14 @@
-use laravel::db::{AnyTransaction, col};
+use laravel::db::{AnyTransaction, Driver, col};
 
 pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    // MySQL/MariaDB utf8mb4 InnoDB unique index keys cap at 3072 bytes (<= 768 chars);
+    // generated keys are <= 86 ASCII bytes, so 512 keeps uniqueness portable across all drivers.
+    let object_key_len = if matches!(tx.driver(), Driver::Postgres | Driver::Sqlite) {
+        1024
+    } else {
+        512
+    };
+
     tx.schema()
         .create("r2_uploads", |table| {
             table.id();
@@ -8,7 +16,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.string("owner_id").length(128);
             table.string("bucket").length(64);
             table.string("purpose").length(64);
-            table.string("object_key").length(1024).unique();
+            table.string("object_key").length(object_key_len).unique();
             table.string("content_type").length(128);
             table.big_integer("size_bytes");
             table.string("visibility").length(16);

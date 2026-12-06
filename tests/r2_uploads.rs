@@ -165,7 +165,7 @@ fn create_no_public_base() -> Application {
 
 fn create_with_active_types_blocked() -> Application {
     configure_with(TestEnvOpts {
-        allowed_types: "image/png,image/svg+xml,text/html,application/xhtml+xml,text/javascript,application/javascript",
+        allowed_types: "image/png,image/svg+xml,text/html,application/xhtml+xml,text/javascript,application/javascript,application/xml,text/xml,application/atom+xml,text/xsl",
         allow_active_public: false,
         ..Default::default()
     })
@@ -868,6 +868,10 @@ async fn m6_denies_active_script_capable_types_for_public_uploads_by_default(
         "application/xhtml+xml",
         "text/javascript",
         "application/javascript",
+        "application/xml",
+        "text/xml",
+        "application/atom+xml",
+        "text/xsl",
     ] {
         let req = CreatePresignedUpload::new("user_1", "assets", active_mime, 1024)
             .visibility(UploadVisibility::Public);
@@ -879,6 +883,32 @@ async fn m6_denies_active_script_capable_types_for_public_uploads_by_default(
             "expected Public upload of '{active_mime}' to be denied by default"
         );
     }
+
+    // is_active_content_type matches case-insensitively across XML/+xml families while keeping safe types allowed.
+    for active in [
+        "IMAGE/SVG+XML",
+        "Text/XML; charset=utf-8",
+        "Application/XML",
+        "application/rss+xml",
+        "application/mathml+xml",
+        "TEXT/XSL",
+    ] {
+        assert!(
+            laravel_rust_r2_uploads::is_active_content_type(active),
+            "expected '{active}' to be classified as active content"
+        );
+    }
+    for passive in ["image/png", "image/webp", "application/json", "application/pdf", "text/plain"] {
+        assert!(
+            !laravel_rust_r2_uploads::is_active_content_type(passive),
+            "expected '{passive}' not to be classified as active content"
+        );
+    }
+
+    // Private uploads of allowed XML/SVG types succeed since they live in the isolated private bucket.
+    let priv_xml = CreatePresignedUpload::new("user_1", "feeds", "application/xml", 1024)
+        .visibility(UploadVisibility::Private);
+    assert!(uploads.create_presigned_upload(priv_xml).await.is_ok());
 
     // Private uploads of allowed types (like SVG) succeed since they live in the private bucket.
     let priv_svg = CreatePresignedUpload::new("user_1", "vectors", "image/svg+xml", 1024)
