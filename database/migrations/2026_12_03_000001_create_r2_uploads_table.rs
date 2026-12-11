@@ -1,6 +1,6 @@
-use laravel::db::{AnyTransaction, Driver, col};
+use laravel::db::{Transaction, Driver, col};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // MySQL/MariaDB utf8mb4 InnoDB unique index keys cap at 3072 bytes (<= 768 chars);
     // generated keys are <= 86 ASCII bytes, so 512 keeps uniqueness portable across all drivers.
     let object_key_len = if matches!(tx.driver(), Driver::Postgres | Driver::Sqlite) {

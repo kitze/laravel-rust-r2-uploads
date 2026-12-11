@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 use laravel::errors::Status;
 use laravel::http::client;
 use laravel::model::create;
@@ -1156,7 +1156,7 @@ pub async fn put_r2_object_bytes(
 }
 
 async fn find_for_owner_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     owner_id: &str,
     public_id: &str,
 ) -> Result<Option<R2Upload>, laravel::Error> {
