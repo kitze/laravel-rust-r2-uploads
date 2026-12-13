@@ -1259,3 +1259,213 @@ async fn direct_sigv4_put_object_bytes_and_sponsor_artwork_upload(
 
     Ok(())
 }
+
+fn create_parameterized_mime_app() -> Application {
+    configure_with(TestEnvOpts {
+        allowed_types: "text/plain; charset=utf-8,application/json; charset=UTF-8,multipart/form-data; boundary=AaB03x,image/jpeg; foo=Bar",
+        ..Default::default()
+    })
+    .create()
+}
+
+#[laravel::test(app = create_parameterized_mime_app)]
+async fn parameterized_mimes_preserve_param_value_case_and_resolve_extensions(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let uploads = app.resolve::<R2UploadService>().await;
+
+    let txt = uploads
+        .create_presigned_upload(CreatePresignedUpload::new(
+            "u1",
+            "docs",
+            "TEXT/PLAIN; Charset=utf-8",
+            128,
+        ))
+        .await?;
+    assert_eq!(txt.upload.content_type, "text/plain; charset=utf-8");
+    assert!(txt.record().object_key.ends_with(".txt"));
+
+    let json_up = uploads
+        .create_presigned_upload(CreatePresignedUpload::new(
+            "u1",
+            "docs",
+            "Application/JSON; CHARSET=UTF-8",
+            128,
+        ))
+        .await?;
+    assert_eq!(json_up.upload.content_type, "application/json; charset=UTF-8");
+    assert!(json_up.record().object_key.ends_with(".json"));
+
+    let jpg = uploads
+        .create_presigned_upload(CreatePresignedUpload::new(
+            "u1",
+            "pics",
+            "Image/JPEG; FOO=Bar",
+            128,
+        ))
+        .await?;
+    assert!(jpg.record().object_key.ends_with(".jpg"));
+
+    // Case-sensitive multipart boundary parameter value is preserved and enforced.
+    let mp_ok = uploads
+        .create_presigned_upload(CreatePresignedUpload::new(
+            "u1",
+            "forms",
+            "MULTIPART/FORM-DATA; Boundary=AaB03x",
+            128,
+        ))
+        .await?;
+    assert_eq!(
+        mp_ok.upload.content_type,
+        "multipart/form-data; boundary=AaB03x"
+    );
+    assert!(
+        uploads
+            .create_presigned_upload(CreatePresignedUpload::new(
+                "u1",
+                "forms",
+                "multipart/form-data; boundary=aab03x",
+                128,
+            ))
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn purge_queue_avoids_starvation_rejects_delete_markers_and_handles_etag_and_owned_put(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel_rust_r2_uploads::put_r2_object_owned;
+
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let uploads = app.resolve::<R2UploadService>().await;
+
+    // 1. Create 3 uploads, delete all 3, advance past put_expires_at.
+    let g1 = uploads
+        .create_presigned_upload(CreatePresignedUpload::new("u1", "a", "image/png", 100))
+        .await?;
+    let g2 = uploads
+        .create_presigned_upload(CreatePresignedUpload::new("u1", "b", "image/png", 100))
+        .await?;
+    let g3 = uploads
+        .create_presigned_upload(CreatePresignedUpload::new("u1", "c", "image/png", 100))
+        .await?;
+    for g in [&g1, &g2, &g3] {
+        uploads.delete_record("u1", &g.upload.public_id).await?;
+    }
+
+    app.travel_to(Timestamp::from_second(BASE_TS + 310).unwrap());
+
+    // Batch size 2: first two fail persistently; cursor pagination AND defer_purge_retry both reach g3!
+    let page1 = uploads.list_unpurged_deletions_after(0, 2).await?;
+    assert_eq!(page1.len(), 2);
+    let page2 = uploads
+        .list_unpurged_deletions_after(page1.last().unwrap().id, 2)
+        .await?;
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].public_id, g3.upload.public_id);
+
+    // Deferring g1 and g2 rotates g3 to the front of list_unpurged_deletions(2)!
+    app.travel_to(Timestamp::from_second(BASE_TS + 320).unwrap());
+    assert!(uploads.defer_purge_retry(&g1.upload.public_id).await?);
+    assert!(uploads.defer_purge_retry(&g2.upload.public_id).await?);
+    let next_batch = uploads.list_unpurged_deletions(2).await?;
+    assert_eq!(next_batch[0].public_id, g3.upload.public_id);
+
+    // 2. delete_remote_for rejects versioned-bucket delete markers (x-amz-delete-marker: true).
+    {
+        let _http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response()
+                .status(204)
+                .header("x-amz-delete-marker", "true"),
+        );
+        assert!(matches!(
+            uploads.delete_remote_for(&next_batch[0]).await,
+            Err(R2UploadError::InvalidState(_))
+        ));
+    }
+
+    // 3. ETag boundaries: 128 bytes preserved verbatim; 129 bytes dropped (never silently truncated).
+    let etag_128 = format!("\"{}\"", "a".repeat(126));
+    let etag_129 = format!("\"{}\"", "b".repeat(127));
+    assert_eq!(etag_128.len(), 128);
+    assert_eq!(etag_129.len(), 129);
+
+    let h128 = uploads
+        .create_presigned_upload(CreatePresignedUpload::new("u2", "e", "image/png", 50))
+        .await?;
+    {
+        let _http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response()
+                .status(200)
+                .header("content-length", "50")
+                .header("etag", &etag_128),
+        );
+        let confirmed = uploads
+            .verify_and_confirm_upload("u2", &h128.upload.public_id)
+            .await?;
+        assert_eq!(confirmed.etag.as_deref(), Some(etag_128.as_str()));
+    }
+
+    let h129 = uploads
+        .create_presigned_upload(CreatePresignedUpload::new("u2", "e", "image/png", 50))
+        .await?;
+    {
+        let _http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response()
+                .status(200)
+                .header("content-length", "50")
+                .header("etag", &etag_129),
+        );
+        let confirmed = uploads
+            .verify_and_confirm_upload("u2", &h129.upload.public_id)
+            .await?;
+        assert_eq!(confirmed.etag, None);
+    }
+
+    // 4. Owned PUT handles large payloads (>256 KiB offload) and identical 128/129 ETag boundaries,
+    //    and timeout scales above 15s for large uploads.
+    let mut cfg = uploads.config().clone();
+    assert!(cfg.effective_put_timeout_secs_for_size(512 * 1024 * 1024) >= 512);
+    cfg.put_timeout_secs = 120;
+    assert_eq!(cfg.effective_put_timeout_secs_for_size(1024), 120);
+
+    let big_payload = vec![0xABu8; 300 * 1024];
+    {
+        let _http = client::fake().with(
+            "https://acct123.r2.cloudflarestorage.com/*",
+            client::response()
+                .status(200)
+                .header("etag", &etag_129),
+        );
+        let res = put_r2_object_owned(
+            &cfg,
+            "large/blob.bin",
+            big_payload,
+            "application/octet-stream",
+            None,
+        )
+        .await?;
+        assert_eq!(res.size_bytes, 300 * 1024);
+        assert_eq!(res.etag, None);
+    }
+
+    // 5. Purge settlement buffer delays purge eligibility beyond put_expires_at.
+    let mut settled_cfg = uploads.config().clone();
+    settled_cfg.purge_settlement_secs = 120;
+    let settled_svc = R2UploadService::new(settled_cfg)?;
+    app.travel_to(Timestamp::from_second(BASE_TS + 350).unwrap());
+    // g1/g2/g3 had put_expires_at = BASE_TS + 300; with 120s settlement they are ineligible at +350
+    assert!(settled_svc.list_unpurged_deletions(10).await?.is_empty());
+    app.travel_to(Timestamp::from_second(BASE_TS + 425).unwrap());
+    assert_eq!(settled_svc.list_unpurged_deletions(10).await?.len(), 3);
+
+    Ok(())
+}

@@ -8,13 +8,18 @@ use laravel::model::create;
 use laravel::time::ToSpan;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{MIN_PRESIGN_PUT_TTL_SECS, R2Config, is_active_content_type};
+use crate::config::{
+    MIN_PRESIGN_PUT_TTL_SECS, R2Config, is_active_content_type, normalize_mime_type,
+};
 use crate::models::{R2Upload, R2UploadView, UploadStatus, UploadVisibility};
 use crate::sigv4::{
     redact_presigned_url, redact_private_url, sign_header_delete_at, sign_header_head_at,
-    sign_header_put_at, sign_presigned_get_at, sign_presigned_put_at, uri_encode,
+    sign_header_put_with_sha256_at, sign_presigned_get_at, sign_presigned_put_at, uri_encode,
     validate_object_key,
 };
+use sha2::{Digest, Sha256};
+
+const ASYNC_HASH_OFFLOAD_THRESHOLD_BYTES: usize = 256 * 1024;
 
 const MAX_OWNER_ID_BYTES: usize = 128;
 const MAX_PUBLIC_ID_BYTES: usize = 64;
@@ -306,10 +311,12 @@ impl R2UploadService {
         let purpose = validate_purpose(&req.purpose)?;
         let target_bucket = self.resolve_bucket(req.visibility)?.to_owned();
 
-        let content_type = req.content_type.trim().to_ascii_lowercase();
-        if content_type.is_empty()
-            || content_type.len() > MAX_CONTENT_TYPE_BYTES
-            || content_type.bytes().any(|b| b.is_ascii_control())
+        let Some(content_type) = normalize_mime_type(&req.content_type) else {
+            return Err(R2UploadError::DisallowedContentType(
+                sanitize_mime_for_error(&req.content_type),
+            ));
+        };
+        if content_type.len() > MAX_CONTENT_TYPE_BYTES
             || !self
                 .config
                 .allowed_mime_types()
@@ -550,11 +557,7 @@ impl R2UploadService {
             });
         }
 
-        let etag = response
-            .header("etag")
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && !v.bytes().any(|b| b.is_ascii_control()))
-            .map(|v| v.chars().take(MAX_ETAG_BYTES).collect::<String>());
+        let etag = parse_etag(response.header("etag"));
 
         self.transition_confirmed_tx(&owner_id, &public_id, etag)
             .await
@@ -673,7 +676,6 @@ impl R2UploadService {
 
         let owner_id = validate_owner_id(owner_id)?;
         let public_id = validate_public_id(public_id)?;
-        let now_secs = laravel::now().timestamp().as_second();
 
         let record = self
             .find_for_owner(&owner_id, &public_id)
@@ -686,6 +688,8 @@ impl R2UploadService {
                 record.public_id, record.status
             )));
         }
+
+        let now_secs = laravel::now().timestamp().as_second();
 
         let mut get_ttl = self.config.effective_get_ttl_secs();
         if let Some(exp) = record.expires_at {
@@ -790,6 +794,15 @@ impl R2UploadService {
 
         let status = response.status().as_u16();
         if matches!(status, 200 | 204) {
+            if response
+                .header("x-amz-delete-marker")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            {
+                return Err(R2UploadError::InvalidState(format!(
+                    "bucket '{}' created a delete marker instead of physically purging '{}'; versioned buckets are not supported for unversioned physical purge",
+                    upload.bucket, upload.public_id
+                )));
+            }
             return Ok(());
         }
 
@@ -874,14 +887,20 @@ impl R2UploadService {
     }
 
     /// Lists up to `limit` (clamped `1..=500`) deleted uploads awaiting durable remote deletion
-    /// whose presigned `PUT` URL has already expired (`put_expires_at <= now`), preventing
-    /// delete-before-PUT orphaned objects and allowing crash-safe retries.
+    /// whose presigned `PUT` URL has already expired (plus any configured `purge_settlement_secs`),
+    /// ordered oldest-updated first so deferred retries do not starve newer deletions.
+    ///
+    /// For full-queue traversal within a single polling cycle without starvation, pair with
+    /// [`Self::list_unpurged_deletions_after`] or call [`Self::defer_purge_retry`] on failures.
     pub async fn list_unpurged_deletions(
         &self,
         limit: i64,
     ) -> Result<Vec<R2Upload>, R2UploadError> {
         let batch_limit = limit.clamp(1, MAX_BATCH_LIMIT);
         let now_secs = laravel::now().timestamp().as_second();
+        let settlement_i64 =
+            i64::try_from(self.config.effective_purge_settlement_secs()).unwrap_or(0);
+        let purge_cutoff = now_secs.saturating_sub(settlement_i64);
         let deleted_status = UploadStatus::Deleted.as_str();
 
         db::query!(
@@ -891,13 +910,65 @@ impl R2UploadService {
              FROM r2_uploads
              WHERE status = {deleted_status}
                AND purged_at IS NULL
-               AND put_expires_at <= {now_secs}
+               AND put_expires_at <= {purge_cutoff}
+             ORDER BY updated_at ASC, id ASC
+             LIMIT {batch_limit}"
+        )
+        .select_as::<R2Upload>()
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Keyset-paginated counterpart to [`Self::list_unpurged_deletions`] returning eligible
+    /// unpurged deletions with `id > after_id` ordered by `id ASC`, enabling a cleanup worker to
+    /// traverse the entire backlog in a polling cycle even when earlier records repeatedly fail.
+    pub async fn list_unpurged_deletions_after(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<R2Upload>, R2UploadError> {
+        let batch_limit = limit.clamp(1, MAX_BATCH_LIMIT);
+        let now_secs = laravel::now().timestamp().as_second();
+        let settlement_i64 =
+            i64::try_from(self.config.effective_purge_settlement_secs()).unwrap_or(0);
+        let purge_cutoff = now_secs.saturating_sub(settlement_i64);
+        let deleted_status = UploadStatus::Deleted.as_str();
+
+        db::query!(
+            "SELECT id, public_id, owner_id, bucket, purpose, object_key, content_type,
+                    size_bytes, visibility, status, etag, put_expires_at, expires_at,
+                    confirmed_at, purged_at, created_at, updated_at
+             FROM r2_uploads
+             WHERE status = {deleted_status}
+               AND purged_at IS NULL
+               AND put_expires_at <= {purge_cutoff}
+               AND id > {after_id}
              ORDER BY id ASC
              LIMIT {batch_limit}"
         )
         .select_as::<R2Upload>()
         .await
         .map_err(Into::into)
+    }
+
+    /// Touches `updated_at` on a failing unpurged deletion so it rotates behind older unattempted
+    /// rows in [`Self::list_unpurged_deletions`], preventing head-of-line starvation.
+    pub async fn defer_purge_retry(&self, public_id: &str) -> Result<bool, R2UploadError> {
+        let public_id = validate_public_id(public_id)?;
+        let now = laravel::now().timestamp();
+        let deleted_status = UploadStatus::Deleted.as_str();
+
+        let updated = db::query!(
+            "UPDATE r2_uploads
+             SET updated_at = {now}
+             WHERE public_id = {public_id}
+               AND status = {deleted_status}
+               AND purged_at IS NULL"
+        )
+        .update()
+        .await?;
+
+        Ok(updated > 0)
     }
 
     /// Records that a deleted upload's remote R2/S3 object has been purged. Returns `true` if
@@ -1006,6 +1077,20 @@ impl R2UploadService {
         put_r2_object_bytes(&self.config, key, bytes, content_type, cache_control).await
     }
 
+    /// Zero-copy owned-buffer counterpart to [`Self::put_object_bytes`], moving `bytes` directly
+    /// into the outbound request body and offloading SHA-256 hashing of large payloads to a
+    /// blocking worker thread.
+    pub async fn put_object_owned(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        cache_control: Option<&str>,
+    ) -> Result<PutObjectResult, R2UploadError> {
+        self.ensure_ready()?;
+        put_r2_object_owned(&self.config, key, bytes, content_type, cache_control).await
+    }
+
     /// Validates sponsor artwork magic bytes and size limits (WebP <= 1 MiB or GIF <= 10 MiB),
     /// computes the content-addressed `sponsors/<owner24_hex>/<sha256>.<ext>` key, and uploads
     /// directly to the configured primary R2 bucket with immutable `Cache-Control`.
@@ -1064,10 +1149,25 @@ impl R2UploadService {
 /// header authentication (`laravel::http::client::put` / `reqwest` with redirects disabled).
 ///
 /// Validates `config`, `key`, `content_type`, optional `cache_control`, and `config.max_file_bytes`.
+/// For large payloads where you already own a `Vec<u8>`, prefer [`put_r2_object_owned`] to avoid
+/// duplicating the buffer in memory.
 pub async fn put_r2_object_bytes(
     config: &R2Config,
     key: &str,
     bytes: &[u8],
+    content_type: &str,
+    cache_control: Option<&str>,
+) -> Result<PutObjectResult, R2UploadError> {
+    put_r2_object_owned(config, key, bytes.to_vec(), content_type, cache_control).await
+}
+
+/// Zero-copy owned-buffer direct `PUT` to `config.bucket` using AWS Signature V4 header
+/// authentication. Offloads SHA-256 hashing of payloads `>= 256 KiB` onto `spawn_blocking` and
+/// scales the HTTP timeout to payload size.
+pub async fn put_r2_object_owned(
+    config: &R2Config,
+    key: &str,
+    bytes: Vec<u8>,
     content_type: &str,
     cache_control: Option<&str>,
 ) -> Result<PutObjectResult, R2UploadError> {
@@ -1086,23 +1186,40 @@ pub async fn put_r2_object_bytes(
     let bucket = config
         .validated_bucket()
         .map_err(R2UploadError::InvalidConfig)?;
+
+    let (bytes, content_sha256) = if bytes.len() >= ASYNC_HASH_OFFLOAD_THRESHOLD_BYTES {
+        tokio::task::spawn_blocking(move || {
+            let digest = hex::encode(Sha256::digest(&bytes));
+            (bytes, digest)
+        })
+        .await
+        .map_err(|_| R2UploadError::Transport {
+            operation: "put_object",
+        })?
+    } else {
+        let digest = hex::encode(Sha256::digest(&bytes));
+        (bytes, digest)
+    };
+
     let now_secs = laravel::now().timestamp().as_second();
-    let signed = sign_header_put_at(
+    let signed = sign_header_put_with_sha256_at(
         config,
         bucket,
         key,
-        bytes,
+        &content_sha256,
         content_type,
         cache_control,
         now_secs,
     )?;
 
+    let timeout_secs = i64::try_from(config.effective_put_timeout_secs_for_size(size_bytes))
+        .unwrap_or(60);
     let mut req = client::put(&signed.url)
-        .body(bytes.to_vec(), &signed.content_type)
+        .body(bytes, &signed.content_type)
         .header("x-amz-date", &signed.amz_date)
         .header("x-amz-content-sha256", &signed.content_sha256)
         .header("authorization", &signed.authorization)
-        .timeout(15.seconds())
+        .timeout(timeout_secs.seconds())
         .configure_transport(|t| t.redirect(client::reqwest::redirect::Policy::none()));
     if let Some(ref cc) = signed.cache_control {
         req = req.header("cache-control", cc);
@@ -1127,11 +1244,7 @@ pub async fn put_r2_object_bytes(
         });
     }
 
-    let etag = response
-        .header("etag")
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && !v.bytes().any(|b| b.is_ascii_control()))
-        .map(|v| v.chars().take(MAX_ETAG_BYTES).collect::<String>());
+    let etag = parse_etag(response.header("etag"));
 
     let public_url = config
         .validated_public_base_url()
@@ -1244,8 +1357,24 @@ fn sanitize_mime_for_error(raw: &str) -> String {
     }
 }
 
+fn parse_etag(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ETAG_BYTES
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn extension_for_content_type(content_type: &str) -> &'static str {
-    match content_type {
+    let base = content_type
+        .split_once(';')
+        .map_or(content_type, |(base, _)| base)
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
         "image/png" => "png",
         "image/jpeg" => "jpg",
         "image/webp" => "webp",

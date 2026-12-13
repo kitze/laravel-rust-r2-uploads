@@ -9,6 +9,10 @@ pub const MIN_PRESIGN_GET_TTL_SECS: u64 = 30;
 pub const MAX_PRESIGN_GET_TTL_SECS: u64 = 86_400;
 pub const MIN_PENDING_GRACE_SECS: u64 = 60;
 pub const MAX_PENDING_GRACE_SECS: u64 = 86_400;
+pub const MIN_PUT_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_PUT_TIMEOUT_SECS: u64 = 60;
+pub const MAX_PUT_TIMEOUT_SECS: u64 = 3600;
+pub const MAX_PURGE_SETTLEMENT_SECS: u64 = 86_400;
 /// AWS S3 / Cloudflare R2 single-PUT maximum object size (5 GiB).
 pub const MAX_SINGLE_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -93,6 +97,16 @@ pub struct R2Config {
     /// Allows `http://127.0.0.1` / `http://localhost` / `http://[::1]` endpoints in local dev/tests.
     #[env("R2_UPLOADS_ALLOW_INSECURE_ENDPOINT", default = false)]
     pub allow_insecure_endpoint: bool,
+
+    /// Base timeout in seconds for server-side direct PUT uploads (clamped `15..=3600`, default `60`).
+    /// Large payloads automatically scale above this floor based on payload size.
+    #[env("R2_UPLOADS_PUT_TIMEOUT_SECS", default = 60)]
+    pub put_timeout_secs: u64,
+
+    /// Optional settlement delay in seconds after `put_expires_at` before deleted uploads become
+    /// eligible for remote purge, allowing already-accepted in-flight PUTs to settle (clamped `0..=86400`, default `0`).
+    #[env("R2_UPLOADS_PURGE_SETTLEMENT_SECS", default = 0)]
+    pub purge_settlement_secs: u64,
 }
 
 impl fmt::Debug for R2Config {
@@ -143,6 +157,8 @@ impl fmt::Debug for R2Config {
             .field("allowed_content_types", &self.allowed_content_types)
             .field("allow_active_public_types", &self.allow_active_public_types)
             .field("allow_insecure_endpoint", &self.allow_insecure_endpoint)
+            .field("put_timeout_secs", &self.put_timeout_secs)
+            .field("purge_settlement_secs", &self.purge_settlement_secs)
             .finish()
     }
 }
@@ -171,6 +187,22 @@ impl R2Config {
             .clamp(MIN_PENDING_GRACE_SECS, MAX_PENDING_GRACE_SECS)
     }
 
+    /// Clamped base timeout for server-side direct PUT uploads (`15..=3600` seconds), scaled up
+    /// for large payloads so multi-gigabyte uploads do not fail on a fixed short timeout.
+    pub fn effective_put_timeout_secs_for_size(&self, size_bytes: u64) -> u64 {
+        let base = self
+            .put_timeout_secs
+            .clamp(MIN_PUT_TIMEOUT_SECS, MAX_PUT_TIMEOUT_SECS);
+        // Reserve 15s connection overhead plus at least 1s per MiB (~8 Mbit/s floor).
+        let size_based = MIN_PUT_TIMEOUT_SECS.saturating_add(size_bytes / (1024 * 1024));
+        base.max(size_based).min(MAX_PUT_TIMEOUT_SECS)
+    }
+
+    /// Clamped purge settlement buffer in seconds (`0..=86400`).
+    pub fn effective_purge_settlement_secs(&self) -> u64 {
+        self.purge_settlement_secs.min(MAX_PURGE_SETTLEMENT_SECS)
+    }
+
     /// Returns the trimmed optional AWS session token (`X-Amz-Security-Token`), if configured.
     pub fn normalized_session_token(&self) -> Option<&str> {
         self.session_token
@@ -179,14 +211,14 @@ impl R2Config {
             .filter(|v| !v.is_empty())
     }
 
-    /// Parses the configured comma-separated MIME allowlist into normalized lowercase types.
+    /// Parses the configured comma-separated MIME allowlist into normalized media types
+    /// (lowercasing type, subtype, and parameter names while preserving case-sensitive parameter values).
     pub fn allowed_mime_types(&self) -> Vec<String> {
         let mut out = Vec::new();
         for item in self
             .allowed_content_types
             .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+            .filter_map(normalize_mime_type)
         {
             if !out.iter().any(|existing| existing == &item) {
                 out.push(item);
@@ -321,6 +353,41 @@ pub(crate) fn validate_bucket_name<'a>(raw: &'a str, name: &str) -> Result<&'a s
         ));
     }
     Ok(bucket)
+}
+
+/// Normalizes a media type string by lowercasing `type/subtype` and parameter names while
+/// preserving case-sensitive parameter values (such as multipart boundaries).
+pub fn normalize_mime_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut parts = trimmed.split(';');
+    let base = parts.next()?.trim().to_ascii_lowercase();
+    if base.is_empty() {
+        return None;
+    }
+    let mut normalized = base;
+    for param in parts {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = param.split_once('=') {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                return None;
+            }
+            normalized.push_str("; ");
+            normalized.push_str(&name);
+            normalized.push('=');
+            normalized.push_str(value);
+        } else {
+            return None;
+        }
+    }
+    Some(normalized)
 }
 
 /// Returns `true` for script-capable / active browser content types that pose stored-XSS risk

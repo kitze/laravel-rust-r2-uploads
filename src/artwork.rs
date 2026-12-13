@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::config::R2Config;
 use crate::service::{PutObjectResult, R2UploadError, put_r2_object_bytes};
@@ -74,9 +75,54 @@ pub fn detect_artwork_format(bytes: &[u8]) -> Option<ArtworkFormat> {
     }
     if bytes.len() <= MAX_STILL_ARTWORK_SIZE && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
     {
+        if is_animated_webp(bytes) {
+            return None;
+        }
         return Some(ArtworkFormat::Webp);
     }
     None
+}
+
+/// Detects animated WebP containers per RFC 9649: either a `VP8X` chunk with the animation flag
+/// (bit 1, `0x02`) set, or an `ANIM`/`ANMF` chunk in the RIFF chunk stream.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 20 {
+        return false;
+    }
+    let mut offset = 12usize;
+    while offset.saturating_add(8) <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+
+        if fourcc == b"VP8X" {
+            if let Some(&flags) = bytes.get(payload_start)
+                && (flags & 0x02) != 0
+            {
+                return true;
+            }
+        } else if fourcc == b"ANIM" || fourcc == b"ANMF" {
+            return true;
+        } else if !fourcc.iter().all(|b| b.is_ascii_alphanumeric() || *b == b' ') {
+            // Synthetic/non-chunked test payload; stop scanning.
+            break;
+        }
+
+        let padded_size = chunk_size.saturating_add(chunk_size & 1);
+        let Some(next) = payload_start.checked_add(padded_size) else {
+            break;
+        };
+        if next <= offset || next > bytes.len() {
+            break;
+        }
+        offset = next;
+    }
+    false
 }
 
 /// Derives the content-addressed R2 object key `sponsors/<owner24_hex>/<sha256>.<ext>`.
@@ -118,11 +164,31 @@ pub fn is_sponsor_artwork_key(key: &str) -> bool {
 /// Returns `true` when `value` is a sponsor artwork URL under `public_base_url` whose path matches
 /// [`is_sponsor_artwork_key`].
 pub fn is_own_artwork_url(value: &str, public_base_url: Option<&str>) -> bool {
-    let Some(base) = public_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(base_raw) = public_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let prefix = format!("{}/", base.trim_end_matches('/'));
-    let Some(key) = value.strip_prefix(&prefix) else {
+    let Ok(base_url) = Url::parse(base_raw) else {
+        return false;
+    };
+    if base_url.query().is_some()
+        || base_url.fragment().is_some()
+        || !base_url.username().is_empty()
+        || base_url.password().is_some()
+    {
+        return false;
+    }
+    let Ok(candidate_url) = Url::parse(value.trim()) else {
+        return false;
+    };
+    if candidate_url.query().is_some()
+        || candidate_url.fragment().is_some()
+        || !candidate_url.username().is_empty()
+        || candidate_url.password().is_some()
+    {
+        return false;
+    }
+    let prefix = format!("{}/", base_url.as_str().trim_end_matches('/'));
+    let Some(key) = candidate_url.as_str().strip_prefix(&prefix) else {
         return false;
     };
     is_sponsor_artwork_key(key)
@@ -296,6 +362,16 @@ mod tests {
             &full_url,
             Some("https://media.example.com/")
         ));
+        // Normalized base URLs (uppercase host, explicit default port, path prefix) match generated URLs.
+        assert!(is_own_artwork_url(
+            &full_url,
+            Some("https://MEDIA.example.com:443/")
+        ));
+        let prefixed_url = format!("https://media.example.com/cdn/{key}");
+        assert!(is_own_artwork_url(
+            &prefixed_url,
+            Some("https://MEDIA.example.com:443/cdn/")
+        ));
         assert!(!is_own_artwork_url(
             "https://media.example.com/x.webp",
             Some("https://media.example.com")
@@ -305,5 +381,33 @@ mod tests {
             Some("https://other.example.com")
         ));
         assert!(!is_own_artwork_url(&full_url, None));
+    }
+
+    #[test]
+    fn rejects_animated_webp_while_accepting_static_vp8x_webp() {
+        // Static VP8X WebP (flags = 0x10 alpha only, animation bit 0x02 unset) is accepted.
+        let mut static_vp8x = Vec::new();
+        static_vp8x.extend_from_slice(b"RIFF");
+        static_vp8x.extend_from_slice(&26u32.to_le_bytes());
+        static_vp8x.extend_from_slice(b"WEBP");
+        static_vp8x.extend_from_slice(b"VP8X");
+        static_vp8x.extend_from_slice(&10u32.to_le_bytes());
+        static_vp8x.extend_from_slice(&[0x10, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+        assert_eq!(
+            detect_artwork_format(&static_vp8x),
+            Some(ArtworkFormat::Webp)
+        );
+
+        // Animated VP8X WebP (flags = 0x02 animation bit set) is rejected.
+        let mut animated_vp8x = static_vp8x.clone();
+        animated_vp8x[20] = 0x02;
+        assert_eq!(detect_artwork_format(&animated_vp8x), None);
+
+        // WebP containing an ANIM chunk even without VP8X flag is rejected.
+        let mut anim_chunk = static_vp8x;
+        anim_chunk.extend_from_slice(b"ANIM");
+        anim_chunk.extend_from_slice(&6u32.to_le_bytes());
+        anim_chunk.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        assert_eq!(detect_artwork_format(&anim_chunk), None);
     }
 }

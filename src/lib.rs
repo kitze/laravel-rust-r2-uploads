@@ -17,18 +17,18 @@ pub use crate::artwork::{
     detect_artwork_format, is_own_artwork_url, is_sponsor_artwork_key, sponsor_artwork_key,
     upload_sponsor_artwork_bytes,
 };
-pub use crate::config::{R2Config, is_active_content_type};
+pub use crate::config::{R2Config, is_active_content_type, normalize_mime_type};
 pub use crate::models::{R2Upload, R2UploadView, UploadStatus, UploadVisibility};
 pub use crate::service::{
     CreatePresignedUpload, PresignedDownload, PresignedUpload, PutObjectResult, R2UploadError,
-    R2UploadService, put_r2_object_bytes, validate_purpose,
+    R2UploadService, put_r2_object_bytes, put_r2_object_owned, validate_purpose,
 };
 pub use crate::sigv4::{
     PresignMethod, SignedHeaderRequest, SignedPresignedUrl, SignedPutRequest,
     canonical_path_style_uri, canonicalize_header_value, host_header_for_url, redact_presigned_url,
-    sign_header_delete_at, sign_header_head_at, sign_header_put_at, sign_header_request_at,
-    sign_presigned_get_at, sign_presigned_put_at, sign_presigned_url_at, uri_encode,
-    validate_object_key,
+    sign_header_delete_at, sign_header_head_at, sign_header_put_at, sign_header_put_with_sha256_at,
+    sign_header_request_at, sign_presigned_get_at, sign_presigned_put_at, sign_presigned_url_at,
+    uri_encode, validate_object_key,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");

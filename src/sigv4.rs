@@ -621,6 +621,40 @@ pub fn sign_header_put_at(
     cache_control: Option<&str>,
     now_unix: i64,
 ) -> Result<SignedPutRequest, R2UploadError> {
+    let content_sha256 = hex::encode(Sha256::digest(body));
+    sign_header_put_with_sha256_at(
+        config,
+        bucket,
+        key,
+        &content_sha256,
+        content_type,
+        cache_control,
+        now_unix,
+    )
+}
+
+/// Deterministically signs a server-side S3/R2 `PUT` request against `bucket` using a precomputed
+/// 64-character lowercase hex SHA-256 payload digest (allowing large payloads to hash off the async
+/// worker thread via `spawn_blocking`).
+pub fn sign_header_put_with_sha256_at(
+    config: &R2Config,
+    bucket: &str,
+    key: &str,
+    content_sha256: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    now_unix: i64,
+) -> Result<SignedPutRequest, R2UploadError> {
+    if content_sha256.len() != 64
+        || !content_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(R2UploadError::InvalidInput(
+            "content_sha256 must be a 64-character lowercase hex digest".into(),
+        ));
+    }
+
     config
         .validate_ready()
         .map_err(R2UploadError::InvalidConfig)?;
@@ -671,7 +705,7 @@ pub fn sign_header_put_at(
     let host = host_header_for_url(&endpoint)?;
     let canonical_uri = canonical_path_style_uri(&endpoint, bucket, key);
     let credential_scope = format!("{date_stamp}/{region}/{AWS_SERVICE}/{AWS_TERMINATOR}");
-    let content_sha256 = hex::encode(Sha256::digest(body));
+    let content_sha256 = content_sha256.to_owned();
 
     let mut headers_to_sign: BTreeMap<&'static str, String> = BTreeMap::new();
     headers_to_sign.insert("content-type", canonical_ct.clone());
